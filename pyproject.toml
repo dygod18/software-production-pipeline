@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "software-production-pipeline"
+version = "0.1.0"
+description = "Self-hosted software production pipeline from pull request to verified release"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["langgraph>=1.0,<2", "langgraph-checkpoint-sqlite>=2,<4", "cryptography>=42,<48"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10", "build>=1.2,<2"]
+
+[project.scripts]
+spp = "spp.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+spp = ["static/*", "templates/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

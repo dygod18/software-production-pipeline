@@ -1,0 +1,34 @@
+image:
+  repository: ghcr.io/dygod18/software-production-pipeline
+  tag: ""
+  digest: ""
+  pullPolicy: IfNotPresent
+
+# Optional Secret references must exist in the release's namespace.
+imagePullSecrets: []
+secrets:
+  environmentSecret: ""
+config:
+  existingSecret: ""
+  key: config.json
+  # Empty config enables initial onboarding. Keep credentials in a Secret.
+  inline: {}
+
+access:
+  # Both targets must match the environment configuration. Namespaces and
+  # Deployments are provisioned separately so the controller cannot create them.
+  environments:
+    staging: {}
+    production: {}
+
+persistence:
+  existingClaim: ""
+  size: 2Gi
+  storageClass: ""
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    memory: 512Mi

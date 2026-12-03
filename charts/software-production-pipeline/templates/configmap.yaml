@@ -1,0 +1,10 @@
+{{- if not .Values.config.existingSecret }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "spp.name" . }}-config
+  labels:
+    {{- include "spp.labels" . | nindent 4 }}
+data:
+  config.json: {{ .Values.config.inline | toJson | quote }}
+{{- end }}

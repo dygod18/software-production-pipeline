@@ -1,0 +1,40 @@
+{
+  "public_url": "http://127.0.0.1:8080",
+  "operator_ids": ["1234567"],
+  "repository": {
+    "repository": "example-org/hello",
+    "app_id": 123456,
+    "installation_id": 12345678,
+    "client_id": "replace-with-github-app-client-id",
+    "private_key_env": "SPP_GITHUB_PRIVATE_KEY",
+    "client_secret_env": "SPP_GITHUB_CLIENT_SECRET",
+    "workflow": "software-production.yml",
+    "platform": "linux/amd64"
+  },
+  "environments": {
+    "staging": {
+      "namespace": "hello-staging",
+      "deployment": "hello",
+      "container": "web",
+      "health_url": "http://hello.hello-staging.svc.cluster.local/health"
+    },
+    "production": {
+      "namespace": "hello-production",
+      "deployment": "hello",
+      "container": "web",
+      "health_url": "http://hello.hello-production.svc.cluster.local/health"
+    }
+  },
+  "model": {
+    "name": "your-model",
+    "base_url": "https://inference.example.invalid/v1",
+    "api_key_env": "SPP_MODEL_API_KEY"
+  },
+  "policy": {
+    "poll_seconds": 30,
+    "observation_seconds": 86400,
+    "action_timeout_seconds": 3600,
+    "fix_rounds": 2,
+    "repair_paths": ["src/"]
+  }
+}

@@ -1,0 +1,6 @@
+apiVersion: v2
+name: software-production-pipeline
+description: Self-hosted software production pipeline controller
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

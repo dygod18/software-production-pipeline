@@ -1,0 +1,31 @@
+name: Publish controller image and chart
+on:
+  push:
+    tags: [v*]
+permissions:
+  contents: read
+  packages: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Set up QEMU
+        run: docker run --privileged --rm tonistiigi/binfmt --install arm64
+      - run: docker buildx create --use
+      - name: Publish controller
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          repo="$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          docker buildx build --platform linux/amd64,linux/arm64 -t "ghcr.io/$repo:${GITHUB_REF_NAME#v}" --push .
+      - name: Publish Helm chart
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          helm lint --strict ./charts/software-production-pipeline
+          helm package ./charts/software-production-pipeline --version "${GITHUB_REF_NAME#v}" --app-version "${GITHUB_REF_NAME#v}"
+          owner="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          helm push "software-production-pipeline-${GITHUB_REF_NAME#v}.tgz" "oci://ghcr.io/$owner/charts"

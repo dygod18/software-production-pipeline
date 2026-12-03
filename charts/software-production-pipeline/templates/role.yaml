@@ -1,0 +1,46 @@
+{{- $root := . -}}
+{{- $namespaces := dict -}}
+{{- range $environment, $target := .Values.access.environments }}
+  {{- if $target }}
+    {{- $namespace := required (printf "access.environments.%s.namespace is required" $environment) $target.namespace -}}
+    {{- $deployment := required (printf "access.environments.%s.deployment is required" $environment) $target.deployment -}}
+    {{- $_ := set $namespaces $namespace (append (get $namespaces $namespace | default list) $deployment | uniq) -}}
+  {{- end }}
+{{- end }}
+{{- range $namespace, $deployments := $namespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "spp.name" $root }}
+  namespace: {{ $namespace | quote }}
+  labels:
+    {{- include "spp.labels" $root | nindent 4 }}
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: {{ $deployments | toJson }}
+    verbs: ["get", "patch"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "spp.name" $root }}
+  namespace: {{ $namespace | quote }}
+  labels:
+    {{- include "spp.labels" $root | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "spp.name" $root }}
+    namespace: {{ $root.Release.Namespace | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "spp.name" $root }}
+{{- end }}
