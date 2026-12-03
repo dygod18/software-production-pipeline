@@ -11,6 +11,7 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, TypedDict
+from urllib.parse import quote
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
@@ -509,6 +510,19 @@ class Pipeline:
                     elif not workflow_ready:
                         detail = "Merge the exact managed workflow setup PR."
                     status[name].update(ok=bool(workflow_ready and dockerfile_ready), detail=detail)
+                elif name == "environments":
+                    details = []
+                    for environment in ("staging", "production"):
+                        target = result.get(environment) or {}
+                        if target.get("status") == "SUCCEEDED":
+                            if target.get("http_status") is not None:
+                                details.append(f"{environment.title()} health HTTP {target['http_status']}.")
+                            else:
+                                details.append(f"{environment.title()} checked.")
+                        elif target.get("reason"):
+                            details.append(f"{environment.title()} — {filtered(str(target['reason']), 150)}.")
+                    if details:
+                        status[name]["detail"] = " ".join(details)
             except (RuntimeError, ValueError, OSError) as exc:
                 status[name].update(ok=False, detail=filtered(str(exc), 300))
         status["ok"] = all(status[key]["ok"] for key in ("repository", "environments", "model"))
@@ -566,7 +580,100 @@ class Pipeline:
             "event_type": wait["expected_event"], "occurred_at": self.now(), **extra,
         })
 
-    def tick(self) -> dict:
+    def _pr_notice(self, run: Mapping[str, Any], run_id: str) -> tuple[str, str] | None:
+        head = run.get("head_sha")
+        if run.get("kind") != "release" or not isinstance(head, str) or not SHA.fullmatch(head):
+            return None
+        phase = run["phase"]
+        revision = f"PR head `{head}`"
+        if phase == "PR_TEST":
+            name, message = "admitted", (
+                f"**Software Production Pipeline admitted this PR** at {revision}. "
+                "Wait for the **Ready to merge** comment, then follow the repository’s merge rules. "
+                "A PR merged before the controller admits it will be skipped."
+            )
+        elif phase == "AWAIT_MERGE":
+            name, message = "ready_to_merge", (
+                f"**Ready to merge** · Managed tests passed for {revision}. "
+                "Merge through GitHub when the repository’s required checks and reviews are satisfied."
+            )
+        elif phase == "APPROVAL" and IMAGE.fullmatch(str(run.get("image") or "")):
+            name, message = "production_approval", (
+                f"**Production approval required** · Staging verified `{run['image']}`. "
+                "An authorized operator can approve or cancel this production release in the console."
+            )
+        elif phase == "SUCCEEDED" and IMAGE.fullmatch(str(run.get("image") or "")):
+            name, message = "production_verified", (
+                f"**Production verified** · `{run['image']}` passed the delayed acceptance check."
+            )
+        elif phase == "FIX_DISPATCHED":
+            repair = (run.get("facts", {}).get("fix_pr") or {}).get("number")
+            if type(repair) is not int or repair < 1:
+                return None
+            name, message = "tested_repair", (
+                f"**Tested repair draft** · Managed tests passed for the fix in #{repair}. "
+                "Review the draft and mark it ready to start its own release run."
+            )
+        elif phase in {"FAILED", "BLOCKED"}:
+            name, message = "stopped", (
+                f"**Software Production Pipeline {phase.lower()}** for {revision}. "
+                "See the run timeline for the failed check and latest deployment state."
+            )
+        elif phase == "CANCELLED" and (run.get("facts", {}).get("approval") or {}).get("decision") == "CANCEL":
+            name, message = "cancelled", (
+                f"**Production release cancelled** for {revision} by an authorized operator."
+            )
+        else:
+            return None
+        console = self.config["public_url"]
+        if console.startswith("https://"):
+            url = quote(f"{console}/runs/{run_id}", safe=":/[]")
+            message += f"\n\n[Open run details]({url})"
+        else:
+            message += f"\n\nConsole run ID: `{run_id}`"
+        return name, message
+
+    def _publish_pr_notices(self) -> None:
+        find = getattr(self.github, "find_pr_notice", None)
+        create = getattr(self.github, "create_pr_notice", None)
+        if not callable(find) or not callable(create):
+            return
+        attempts = 0
+        for snapshot in self.runtime.list_threads(limit=100):
+            run = (snapshot.get("values") or {}).get("release") or {}
+            if run.get("policy_digest") != self.policy_digest:
+                continue
+            notice = self._pr_notice(run, snapshot["thread_id"])
+            if notice is None:
+                continue
+            name, body = notice
+            action = f"pr_notice_{name}"
+            action_id = self._action_key(run, action)
+            number = run["number"]
+            receipt = self.ledger.get(action_id)
+            if receipt and receipt["status"] in {"SUCCEEDED", "FAILED"}:
+                continue
+            attempts += 1
+            try:
+                if receipt and receipt["status"] != "PREPARED":
+                    self.actions.reconcile(
+                        action_id, lambda: find(number, action_id) or {"status": "UNKNOWN"}
+                    )
+                else:
+                    # Retry lookup failures before claiming the only allowed POST.
+                    existing = find(number, action_id)
+                    self.actions.perform(
+                        workflow_task_id=run["source_key"], action_name=action, idempotency_key=action_id,
+                        request={"number": number, "milestone": name},
+                        invoke=lambda: existing or create(number, action_id, body),
+                        reconcile=lambda: find(number, action_id) or {"status": "UNKNOWN"},
+                    )
+            except (ValueError, RuntimeError, OSError) as exc:
+                LOG.warning("PR notification could not be confirmed (%s)", type(exc).__name__)
+            if attempts >= 5:
+                return
+
+    def tick(self, *, notify: bool = True) -> dict:
         if not self._tick_lock.acquire(blocking=False):
             return {"ok": True, "detail": "worker already processing"}
         count = 0
@@ -604,19 +711,38 @@ class Pipeline:
                 except (ValueError, RuntimeError, OSError) as exc:
                     errors.append(filtered(str(exc), 150))
             self._last_worker = {"ok": not errors, "at": self.now(), "processed": count, "errors": errors[:5]}
+            if notify:
+                self._notification_tick()
             return self._last_worker
         finally:
             self._tick_lock.release()
 
-    def worker(self, stop: threading.Event) -> None:
+    def _notification_tick(self) -> None:
+        try:
+            self._publish_pr_notices()
+        except Exception as exc:
+            LOG.warning("PR notification scan failed (%s)", type(exc).__name__)
+
+    def _notification_worker(self, stop: threading.Event) -> None:
         while not stop.is_set():
-            try:
-                self.tick()
-            except Exception as exc:
-                # Adapters are independently bounded; preserve existing waits on a tick failure.
-                LOG.error("worker tick failed (%s)", type(exc).__name__)
-                self._last_worker = {"ok": False, "at": self.now(), "detail": "worker tick failed"}
-            stop.wait(self.policy["poll_seconds"])
+            self._notification_tick()
+            stop.wait(min(10, self.policy["poll_seconds"]))
+
+    def worker(self, stop: threading.Event) -> None:
+        notifications = threading.Thread(target=self._notification_worker, args=(stop,), daemon=True)
+        notifications.start()
+        try:
+            while not stop.is_set():
+                try:
+                    self.tick(notify=False)
+                except Exception as exc:
+                    # Adapters are independently bounded; preserve existing waits on a tick failure.
+                    LOG.error("worker tick failed (%s)", type(exc).__name__)
+                    self._last_worker = {"ok": False, "at": self.now(), "detail": "worker tick failed"}
+                stop.wait(self.policy["poll_seconds"])
+        finally:
+            stop.set()
+            notifications.join()
 
     def _view(self, snapshot: Mapping[str, Any]) -> dict:
         values = snapshot.get("values") or {}
@@ -644,9 +770,26 @@ class Pipeline:
 
     def get_run(self, run_id: str) -> dict:
         snapshot = self.runtime.snapshot(run_id)
-        if not (snapshot.get("values") or {}).get("release"):
+        release = (snapshot.get("values") or {}).get("release")
+        if not release:
             raise KeyError(run_id)
-        return self._view(snapshot)
+        run = self._view(snapshot)
+        notices = []
+        for receipt in self.ledger.list_for_task(release["source_key"]):
+            action = receipt["action_name"]
+            if not action.startswith("pr_notice_"):
+                continue
+            notice = {"milestone": action.removeprefix("pr_notice_"), "status": receipt["status"]}
+            comment_id = receipt.get("external_id")
+            if receipt["status"] == "SUCCEEDED" and comment_id and comment_id.isascii() and comment_id.isdigit():
+                notice["github_comment_id"] = comment_id
+                repository = self.config["repository"].get("repository")
+                if repository and run["policy_digest"] == self.policy_digest:
+                    notice["url"] = f"https://github.com/{repository}/pull/{run['number']}#issuecomment-{comment_id}"
+            notices.append(notice)
+        if notices:
+            run["pr_notifications"] = notices
+        return run
 
     def _previous_stable(self, target: dict) -> dict | None:
         if not IMAGE.fullmatch(str(target.get("image") or "")):
@@ -730,6 +873,13 @@ class Pipeline:
                       for event in run.get("timeline", [])]
             lines += ["", "## Evidence", ""]
             lines += [f"- {evidence['kind']} `{evidence['uri']}`" for evidence in run.get("evidence", [])]
+            if run.get("pr_notifications"):
+                lines += ["", "## GitHub PR notifications", ""]
+                for notice in run["pr_notifications"]:
+                    label = notice["milestone"].replace("_", " ")
+                    if notice.get("url"):
+                        label = f"[{label}]({notice['url']})"
+                    lines.append(f"- {label} · `{notice['status']}`")
             return "\n".join(lines) + "\n"
         raise ValueError("report format must be json or md")
 

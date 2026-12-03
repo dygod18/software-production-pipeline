@@ -280,9 +280,22 @@ class Kubernetes:
                     "PATCH", self._deployment_path(target) + "?dryRun=All",
                     body=[{"op": "test", "path": "/metadata/uid", "value": snapshot["uid"]}],
                 )
-                targets[environment] = {"status": "SUCCEEDED", **snapshot}
             except KubernetesError as exc:
                 targets[environment] = {"status": "INCONCLUSIVE", "reason": str(exc)}
+                continue
+            try:
+                http_status = self._health_status(target["health_url"])
+            except (KubernetesError, HTTPException):
+                targets[environment] = {
+                    "status": "INCONCLUSIVE", "reason": "Health endpoint is unreachable from the controller",
+                }
+                continue
+            if 200 <= http_status < 300:
+                targets[environment] = {"status": "SUCCEEDED", **snapshot, "http_status": http_status}
+            else:
+                targets[environment] = {
+                    "status": "INCONCLUSIVE", "reason": f"Health endpoint returned HTTP {http_status}",
+                }
         status = "SUCCEEDED" if all(target["status"] == "SUCCEEDED" for target in targets.values()) else "INCONCLUSIVE"
         return {"status": status, **targets}
 

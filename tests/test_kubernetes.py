@@ -110,12 +110,24 @@ class KubernetesTests(unittest.TestCase):
 
     def test_preflight_confirms_patch_permission_without_applying_changes(self):
         self.request.side_effect = [deployment(), replica_sets(), pods(), deployment()] * 2
-        self.assertEqual(self.kube.preflight()["status"], "SUCCEEDED")
+        with patch.object(self.kube, "_health_status", return_value=204) as health:
+            result = self.kube.preflight()
+        self.assertEqual(result["status"], "SUCCEEDED")
+        self.assertEqual(health.call_count, 2)
+        self.assertEqual(result["production"]["http_status"], 204)
         writes = [call for call in self.request.call_args_list if call.args[0] == "PATCH"]
         self.assertEqual(len(writes), 2)
         for call in writes:
             self.assertTrue(call.args[1].endswith("?dryRun=All"))
             self.assertEqual(call.kwargs["body"], [{"op": "test", "path": "/metadata/uid", "value": "deployment-123"}])
+
+    def test_preflight_identifies_the_unhealthy_target(self):
+        self.request.side_effect = [deployment(), replica_sets(), pods(), deployment()] * 2
+        with patch.object(self.kube, "_health_status", side_effect=[KubeAPIError(None), 404]):
+            result = self.kube.preflight()
+        self.assertEqual(result["status"], "INCONCLUSIVE")
+        self.assertEqual(result["staging"]["reason"], "Health endpoint is unreachable from the controller")
+        self.assertEqual(result["production"]["reason"], "Health endpoint returned HTTP 404")
 
     def test_stored_operation_inspects_without_writing_and_checks_runtime_digest(self):
         live = deployment(NEW, ACTION)

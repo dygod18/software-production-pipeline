@@ -39,6 +39,26 @@ def add_trusted_workflow(github, *, matching=True):
     }
 
 
+def test_pr_notice_marker_is_required_and_must_belong_to_the_app():
+    github = FakeGitHub()
+    github._pr_notice_bot = lambda: "pipeline[bot]"
+    endpoint = "/repos/example/service/issues/42/comments"
+    marker = "<!-- spp-pr-notice:" + sha256(b"notice-id").hexdigest() + " -->"
+    forged = {"id": 6, "body": marker, "user": {"type": "User", "login": "somebody"}}
+    github.routes[("GET", endpoint + "?per_page=100&page=1")] = [forged]
+    assert github.find_pr_notice(42, "notice-id") is None
+
+    actual = {"id": 7, "body": "Ready for review.\n\n" + marker,
+              "user": {"type": "Bot", "login": "pipeline[bot]"}}
+    github.routes[("POST", endpoint)] = actual
+    assert github.create_pr_notice(42, "notice-id", "Ready for review.") == {
+        "status": "SUCCEEDED", "external_id": "7",
+    }
+    assert github.calls[-1] == ("POST", endpoint, {"body": actual["body"]})
+    github.routes[("GET", endpoint + "?per_page=100&page=1")] = [forged, actual]
+    assert github.find_pr_notice(42, "notice-id") == {"status": "SUCCEEDED", "external_id": "7"}
+
+
 def test_discovery_and_dispatch_trust_default_workflow_and_record_run():
     github = FakeGitHub(platform="linux/arm64")
     add_trusted_workflow(github)
@@ -265,6 +285,14 @@ def test_installation_token_signs_short_lived_jwt_and_only_requests_the_selected
     github._api_response = grant
     assert github._installation_token() == github._installation_token() == "fixture-installation"
     assert count == 1
+
+    def unselected(*args, **kwargs):
+        raise GitHubError("GitHub returned HTTP 422", status=422)
+
+    github._installation_cache = ("", 0)
+    github._api_response = unselected
+    with pytest.raises(GitHubError, match="selected in the GitHub App installation settings"):
+        github._installation_token()
 
 
 @pytest.mark.parametrize(("junit", "expected"), [

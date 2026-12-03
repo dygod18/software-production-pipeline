@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import json
 
 import pytest
 
@@ -35,6 +36,10 @@ class GitHubAdapter:
         self.items = [{"number": 1, "head_sha": HEAD, "base_sha": BASE, "title": "Presentation"}]
         self.calls, self.builds, self.branches, self.fixes = [], {}, {}, {}
         self.file_reads = []
+        self.notices = {}
+        self.notice_posts = []
+        self.lose_notice_receipt = False
+        self.fail_notice_lookup = False
         self.failed_tests = [{"name": "test_response", "suite": "tests.test_app", "sha": MERGED}]
         self.test_sources = {"tests/test_app.py": "def test_response():\n    assert greeting() == 'verified release'\n"}
 
@@ -90,6 +95,20 @@ class GitHubAdapter:
 
     def inspect_fix(self, action_id, *, expected_head=None):
         return self.fixes.get(action_id, {"status": "UNKNOWN"})
+
+    def find_pr_notice(self, number, action_id):
+        if self.fail_notice_lookup:
+            raise ConnectionError("Temporary read failure")
+        return self.notices.get((number, action_id))
+
+    def create_pr_notice(self, number, action_id, body):
+        self.notice_posts.append((number, body))
+        receipt = {"status": "SUCCEEDED", "external_id": str(len(self.notice_posts))}
+        self.notices[(number, action_id)] = receipt
+        if self.lose_notice_receipt:
+            self.lose_notice_receipt = False
+            raise TimeoutError("Comment accepted before the response was lost")
+        return receipt
 
 
 class KubernetesAdapter:
@@ -219,6 +238,46 @@ def test_verified_release_enforces_fresh_evidence_and_reconciles_after_restart(l
     assert options["kube"].calls == [("staging", IMAGE_B), ("production", IMAGE_B)]
 
 
+def test_pr_milestones_survive_restart_without_duplicate_notifications(lab):
+    clock, options, open_pipeline = lab
+    github, kube = options["github"], options["kube"]
+    pipe = open_pipeline()
+    github.lose_notice_receipt = True
+    until(pipe, clock, "PR_TEST")
+    assert len(github.notice_posts) == 1
+    assert "wait for" in github.notice_posts[0][1].lower()
+    assert "before" in github.notice_posts[0][1].lower()
+    pipe.close()
+    pipe = open_pipeline()
+    pipe.tick()
+    assert len(github.notice_posts) == 1
+
+    merge(pipe, clock, github)
+    assert "Ready to merge" in github.notice_posts[-1][1]
+    github.fail_notice_lookup = True
+    approval = until(pipe, clock, "APPROVAL")
+    assert not any("Production approval required" in body for _, body in github.notice_posts)
+    assert kube.calls == [("staging", IMAGE_B)]
+    github.fail_notice_lookup = False
+    pipe.tick()
+    assert "Production approval required" in github.notice_posts[-1][1]
+    assert IMAGE_B in github.notice_posts[-1][1]
+    assert kube.calls == [("staging", IMAGE_B)]
+    pipe.decide(approval["id"], "42", "APPROVE", approval["wait"]["binding"])
+    completed = until(pipe, clock, "SUCCEEDED")
+    assert "Production verified" in github.notice_posts[-1][1]
+    assert len(github.notice_posts) == 4
+    report = json.loads(pipe.report(completed["id"], "json"))
+    assert {notice["milestone"]: notice["github_comment_id"] for notice in report["pr_notifications"]} == {
+        "admitted": "1", "ready_to_merge": "2", "production_approval": "3", "production_verified": "4",
+    }
+    assert "https://github.com/acme/example/pull/1#issuecomment-4" in pipe.report(completed["id"], "md")
+    pipe.close()
+    pipe = open_pipeline()
+    pipe.tick()
+    assert len(github.notice_posts) == 4
+
+
 def test_new_pr_revision_conflicts_with_predecessor(lab):
     clock, options, open_pipeline = lab
     pipe = open_pipeline()
@@ -235,6 +294,8 @@ def test_failed_merge_build_only_opens_draft_after_passing_fix_tests(lab):
     merge(pipe, clock, options["github"])
     run = until(pipe, clock, "FIX_DISPATCHED")
     assert list(options["github"].fixes.values()) == [{"status": "SUCCEEDED", "number": 2, "head_sha": FIXED}]
+    assert any(number == 1 and "Tested repair draft" in body and "#2" in body
+               for number, body in options["github"].notice_posts)
     assert options["github"].calls == [(HEAD, False), (MERGED, False), (FIXED, False)]
     model = options["model"]
     request = model.patch_request["failure"]

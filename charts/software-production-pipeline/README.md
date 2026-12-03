@@ -1,12 +1,12 @@
 # Kubernetes installation
 
-[Quick start](../../README.md#quick-start) · [中文快速开始](../../README.zh-CN.md#快速开始)
+[Quick start](../../docs/quickstart.md) · [中文快速上手](../../docs/quickstart.zh-CN.md)
 
 Install the published chart after creating the configuration and credential Secrets described in the quick start. The chart defaults to the public controller image matching the chart's app version.
 
 ```sh
 helm upgrade --install spp oci://ghcr.io/dygod18/charts/software-production-pipeline \
-  --version 0.1.0 --namespace spp --values "$spp_config_dir/values.yaml"
+  --version 0.1.1 --namespace spp --values "$spp_config_dir/values.yaml"
 kubectl -n spp rollout status deployment/spp-spp --timeout=5m
 kubectl -n spp port-forward svc/spp-spp 8080:8080
 ```

@@ -100,6 +100,7 @@ class GitHub:
         if self.platform not in _PLATFORMS:
             raise GitHubError("Platform must be linux/amd64 or linux/arm64")
         self._installation_cache: tuple[str, float] = ("", 0)
+        self._notice_bot_login = ""
         self._opener = urllib.request.build_opener(_NoRedirect())
 
     @property
@@ -156,17 +157,12 @@ class GitHub:
         except (ValueError, UnicodeError):
             raise GitHubError("GitHub returned an invalid JSON response") from None
 
-    def _installation_token(self) -> str:
-        token, expires = self._installation_cache
-        now = time.time()
-        if token and expires > now + 90:
-            return token
+    def _app_token(self, now: float) -> str:
         settings = self.settings
         app_id = str(settings.get("app_id") or "")
-        installation = str(settings.get("installation_id") or "")
         key = self.env.get(str(settings.get("private_key_env") or ""), "")
-        if not app_id.isdigit() or not installation.isdigit() or not key:
-            raise GitHubError("GitHub App ID, installation ID and private key are required")
+        if not app_id.isdigit() or not key:
+            raise GitHubError("GitHub App ID and private key are required")
         from cryptography.hazmat.primitives import hashes, serialization
         from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
@@ -182,10 +178,30 @@ class GitHub:
             jwt = unsigned + b"." + encode(private_key.sign(unsigned, padding.PKCS1v15(), hashes.SHA256()))
         except (TypeError, ValueError):
             raise GitHubError("GitHub App key must be an unencrypted RSA PEM") from None
-        status, _, raw = self._api_response(
-            "POST", f"/app/installations/{installation}/access_tokens",
-            {"repositories": [self.repository.split("/")[1]]}, token=jwt.decode("ascii"),
-        )
+        return jwt.decode("ascii")
+
+    def _installation_token(self) -> str:
+        token, expires = self._installation_cache
+        now = time.time()
+        if token and expires > now + 90:
+            return token
+        installation = str(self.settings.get("installation_id") or "")
+        if not installation.isdigit():
+            raise GitHubError("GitHub App installation ID is required")
+        jwt = self._app_token(now)
+        try:
+            status, _, raw = self._api_response(
+                "POST", f"/app/installations/{installation}/access_tokens",
+                {"repositories": [self.repository.split("/")[1]]}, token=jwt,
+            )
+        except GitHubError as exc:
+            if exc.status == 422:
+                raise GitHubError(
+                    "GitHub rejected the scoped token request (HTTP 422). "
+                    "Check that the repository is selected in the GitHub App installation settings.",
+                    status=422,
+                ) from None
+            raise
         grant = self._decode(raw)
         token = str(grant.get("token") or "")
         try:
@@ -325,6 +341,61 @@ class GitHub:
             if len(items) < 100:
                 break
         return pulls
+
+    def _pr_notice_bot(self) -> str:
+        if not self._notice_bot_login:
+            status, _, raw = self._api_response("GET", "/app", token=self._app_token(time.time()))
+            app = self._decode(raw)
+            slug = str(app.get("slug") or "")
+            if (status != 200 or str(app.get("id")) != str(self.settings.get("app_id"))
+                    or not re.fullmatch(r"[A-Za-z0-9-]{1,100}", slug)):
+                raise GitHubError("GitHub App identity could not be verified for PR notifications")
+            self._notice_bot_login = slug.lower() + "[bot]"
+        return self._notice_bot_login
+
+    def _pr_notice_path(self, number: int) -> str:
+        if type(number) is not int or number < 1:
+            raise GitHubError("A pull request number is required for a PR notification")
+        return f"{self.prefix}/issues/{number}/comments"
+
+    @staticmethod
+    def _pr_notice_marker(action_id: str) -> str:
+        return f"<!-- spp-pr-notice:{_hash_token(action_id)} -->"
+
+    @staticmethod
+    def _pr_notice_receipt(comment: Mapping[str, Any], marker: str, bot_login: str) -> dict | None:
+        author = comment.get("user") or {}
+        identifier = comment.get("id")
+        body = comment.get("body")
+        if (author.get("type") == "Bot" and str(author.get("login") or "").lower() == bot_login
+                and type(identifier) is int and identifier > 0
+                and isinstance(body, str) and body.rstrip().endswith(marker)):
+            return {"status": "SUCCEEDED", "external_id": str(identifier)}
+        return None
+
+    def find_pr_notice(self, number: int, action_id: str) -> dict | None:
+        """Return a receipt only for this App's matching comment."""
+        path = self._pr_notice_path(number)
+        bot = self._pr_notice_bot()
+        marker = self._pr_notice_marker(action_id)
+        for page in range(1, 6):
+            comments = self._api("GET", f"{path}?per_page=100&page={page}")
+            if not isinstance(comments, list):
+                raise GitHubError("GitHub returned an invalid PR notification list")
+            for comment in comments:
+                receipt = self._pr_notice_receipt(comment, marker, bot)
+                if receipt:
+                    return receipt
+            if len(comments) < 100:
+                return None
+        raise GitHubError("Could not confirm that the PR notification is absent")
+
+    def create_pr_notice(self, number: int, action_id: str, body: str) -> dict:
+        path = self._pr_notice_path(number)
+        bot = self._pr_notice_bot()
+        marker = self._pr_notice_marker(action_id)
+        comment = self._api("POST", path, {"body": f"{body}\n\n{marker}"})
+        return self._pr_notice_receipt(comment, marker, bot) or {"status": "UNKNOWN"}
 
     def pull(self, number: int) -> dict[str, Any]:
         raw = self._pull(number)
