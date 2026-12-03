@@ -1,35 +1,20 @@
 # Kubernetes installation
 
-Install the chart with a published or locally loaded controller image. A default installation starts the sign-in page; configure the GitHub App before signing in with an empty configuration and no access to application Deployments.
+[Quick start](../../README.md#quick-start) · [中文快速开始](../../README.zh-CN.md#快速开始)
+
+Install the published chart after creating the configuration and credential Secrets described in the quick start. The chart defaults to the public controller image matching the chart's app version.
 
 ```sh
-helm install pipeline charts/software-production-pipeline \
-  --namespace pipeline --create-namespace \
-  --set image.repository=software-production-pipeline
-kubectl -n pipeline port-forward svc/pipeline-spp 8080:8080
+helm upgrade --install spp oci://ghcr.io/dygod18/charts/software-production-pipeline \
+  --version 0.1.0 --namespace spp --values "$spp_config_dir/values.yaml"
+kubectl -n spp rollout status deployment/spp-spp --timeout=5m
+kubectl -n spp port-forward svc/spp-spp 8080:8080
 ```
 
-For connected environments, place the application config JSON in an existing Secret and provide any referenced environment variables through a second existing Secret in the controller namespace. Set the chart's `config.existingSecret`, `secrets.environmentSecret`, and `access.environments` entries. The namespaces and application Deployments must already exist. The application containers' registry pull credentials are configured on those workloads.
+The namespace `spp` must contain both Secrets. The configuration Secret needs a key named `config.json` unless you set `config.key` to another key. The credential Secret provides the environment variables referenced in that JSON. For a locally built controller image, set `image.repository` and `image.tag`. To pin a digest, set `image.digest`. When working from a source checkout, the same Helm command also accepts `./charts/software-production-pipeline` as the chart path.
 
-```yaml
-image:
-  repository: software-production-pipeline
-config:
-  existingSecret: pipeline-config
-secrets:
-  environmentSecret: pipeline-secrets
-access:
-  environments:
-    staging:
-      namespace: app-staging
-      deployment: app
-    production:
-      namespace: app-production
-      deployment: app
-```
+Set `access.environments.staging` and `access.environments.production` to match the namespace and Deployment pairs in your controller config. Provision each workload separately. The configuration also selects a container and a reachable HTTP health URL for each environment. Private application images need image pull credentials on the application workloads.
 
-Configure the same Deployment and namespace for each connection in the controller configuration. Each connection also supplies its selected container name and HTTP health URL. Environment authorization is generated per namespace for the named Deployments and read-only rollout evidence. For cluster-enforced field restrictions, use a workload admission policy. The controller writes the approved immutable image and action metadata. A user with Deployment patch access outside the controller can still change a workload.
+The chart grants Deployment patch access for the named targets and read access for rollout evidence. A cluster admission policy can further restrict which workload fields the service account may patch. Use a single-platform manifest for pipeline-managed application releases so the runtime Pod digest can be checked against the approved digest.
 
-Use a single-platform manifest for the first deployment integration. Runtime evidence compares the reported Pod image digest with the approved digest. OCI indexes require a separate platform-manifest mapping to verify this evidence reliably.
-
-SQLite state and receipts live on a single persistent volume. The chart intentionally uses one controller replica and recreates it during an update. Changes to existing Config Secrets or environment Secrets require restarting the controller. Route authenticated access through a trusted HTTPS reverse proxy for regular use.
+SQLite state and receipts live on a persistent volume. The chart uses one controller replica and recreates it during an update. Use the cluster's default StorageClass, set `persistence.storageClass`, or provide `persistence.existingClaim` in the controller namespace. Changes to existing Secrets require restarting the controller. For shared access, use an HTTPS reverse proxy and configure the matching public origin and GitHub App callback.
