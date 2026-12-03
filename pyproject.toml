@@ -8,7 +8,7 @@ version = "0.1.1"
 description = "Self-hosted software production pipeline from pull request to verified release"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["langgraph>=1.0,<2", "langgraph-checkpoint-sqlite>=2,<4", "cryptography>=42,<48"]
+dependencies = ["langgraph>=1.0,<2", "langgraph-checkpoint-sqlite>=2,<4", "cryptography>=42,<48", "pyyaml>=6,<7"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<10", "build>=1.2,<2"]

@@ -2,25 +2,38 @@
 
 [简体中文](README.zh-CN.md) · [Releases](https://github.com/dygod18/software-production-pipeline/releases)
 
-Open a PR and let GitHub tell you when to act. Software Production Pipeline comments when the PR is ready to merge, when production needs approval, and when there’s a release result. Subscribe to the PR to receive GitHub notifications for these comments.
+Open a PR and stop babysitting releases. Software Production Pipeline notifies you via **Slack, Feishu, DingTalk, WeCom, or generic webhooks** alongside **GitHub PR comments** only when action is needed (ready to merge, production approval, failure alerts, verified completion). Authorized operators can act in the console or directly on the PR via `/spp approve <digest>`, `/spp retry`, or `/spp rollback`.
 
-**Two actions after opening the PR.** Merge in GitHub and approve production in the console. The pipeline tests the merged commit, verifies staging, and promotes the same image digest to production. It checks production immediately and again after the observation window.
+**Fast, incremental adoption:**
+- **Run locally in minutes**: `spp init` generates a minimal config and automatically uses your local `~/.kube/config`. Deploy via Helm when ready for shared cluster operation.
+- **No all-or-nothing lock-in**: both `staging` and `model` (AI review/repair) are **optional**. Use either the bundled managed workflow or your existing GitHub Actions checks (`ci_mode: "external"`), and allow any trusted OCI registry (GHCR, ACR, ECR, Harbor, etc.).
+- **Built for unattended confidence**: GitHub Webhook ingestion (no missed fast-merges), per-environment deployment serialization, continuous observation monitoring (HTTP probe + Pod restart delta + pluggable external verifier webhook), instant failure alerts with optional auto-rollback, graceful superseding on newer releases, and audited Retry / Override / baseline rollback controls.
 
-Connect a GitHub Cloud repository, your staging and production Kubernetes Deployments, and a compatible model endpoint. The controller runs in your cluster. **[Install and run your first release](docs/quickstart.md)** · [Try the Hello example](examples/hello)
+**[Install and run your first release](docs/quickstart.md)** · [Try the Hello example](examples/hello)
+
+## Quick start (local)
+
+```sh
+pip install -e .
+spp init --output config.local.json
+spp doctor --config config.local.json
+spp serve --config config.local.json
+```
 
 ## Release workflow
 
 ```mermaid
 flowchart TD
-    OPEN["Open a PR"] --> REVIEW["AI review and pre-merge tests"]
-    REVIEW -->|Ready to merge comment| MERGE["Merge in GitHub"]
-    REVIEW -->|Blocked| STOP["Needs attention"]
-    MERGE --> TEST["Test the exact merged commit"]
-    TEST -->|Pass| STAGE["Build the image and verify staging"]
-    STAGE -->|Approval comment| APPROVE["Approve production in the console"]
-    APPROVE --> PROD["Deploy the same image digest"]
-    PROD --> HEALTH["Check production now and after the observation window"]
-    HEALTH -->|Pass| DONE["Post the release result"]
+    OPEN["Open a PR (Webhook / poll)"] --> REVIEW["Optional AI review & pre-merge tests"]
+    REVIEW -->|PR comment + IM notice| MERGE["Merge in GitHub"]
+    REVIEW -->|Blocked| STOP["Alert with diagnostics (Retry / Override)"]
+    MERGE --> TEST["Verify exact merged commit"]
+    TEST -->|Pass| STAGE["Build/resolve digest & optional staging check"]
+    STAGE -->|Approval notice| APPROVE["Approve in console or /spp approve"]
+    APPROVE --> PROD["Queued CAS deploy of exact image digest"]
+    PROD --> HEALTH["Immediate check + continuous observation (restarts/HTTP/verifier)"]
+    HEALTH -->|Pass| DONE["Notify release verified"]
+    HEALTH -->|Degraded| ALERT["Critical alert + manual/auto rollback"]
     TEST -->|Confirmed test regression| FIX["Diagnose, patch and test the repair"]
     FIX -->|Pass| DRAFT["Open a draft fix PR"]
     FIX -->|No verified repair| STOP
@@ -30,21 +43,20 @@ flowchart TD
     class OPEN,MERGE,APPROVE,READY human
 ```
 
-If the pipeline opens a tested fix draft, mark it ready in GitHub to start its own release run. The run report records the commit, tests, image digest, approval and health checks.
-
 ## Architecture
 
 ```mermaid
 flowchart LR
-    OP["Operator in the web console"] --> SPP["SPP controller in Kubernetes"]
-    SPP <-->|PRs, comments and CI evidence| GH["GitHub App and Actions"]
-    GH -->|Publish image| REG["GHCR"]
-    REG -->|Pull by digest| TARGET["Staging and production"]
-    SPP <-->|Deploy image, verify rollout and HTTP health| TARGET
-    SPP <-->|Review and repair with selected code and evidence| MODEL["Configured model"]
-    SPP <--> PV[("Persistent volume<br/>Checkpoints, action records, evidence")]
+    OP["Operator (Console / IM / PR commands)"] --> SPP["SPP controller (local or K8s)"]
+    SPP <-->|Webhooks, PRs and CI evidence| GH["GitHub App and Actions"]
+    GH -->|Publish image| REG["OCI Registry (GHCR / ACR / ECR / Harbor)"]
+    REG -->|Pull by digest| TARGET["Optional staging & production"]
+    SPP <-->|CAS deploy, Pod restarts & health/verifier checks| TARGET
+    SPP -->|Tiered alerts & approval cards| IM["Slack / Feishu / DingTalk / WeCom"]
+    SPP <-->|Optional review & repair| MODEL["Configured model (optional)"]
+    SPP <--> PV[("Persistent store<br/>Checkpoints, action ledger, inspectable evidence")]
 ```
 
-The controller resumes waiting runs from its persistent volume after a restart. [Architecture and approval rules](docs/architecture.md)
+The controller resumes waiting runs after restart, and operational config updates (`operator_ids`, `poll_seconds`, notification webhooks) never invalidate in-flight runs. [Architecture and approval rules](docs/architecture.md)
 
 [Helm settings](charts/software-production-pipeline/README.md) · [Rehearsal checklist](docs/acceptance.md) · [Report an issue](https://github.com/dygod18/software-production-pipeline/issues) · [MIT license](LICENSE)

@@ -262,3 +262,11 @@ code { font: .835rem/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; over
   .brand-mark { width: 1.5rem; height: 1.5rem; }
   .account { font-size: .76rem; }
 }
+
+
+.fact-list { margin: 0; padding: 0 1.2rem 1rem; border-top: 1px solid var(--line); list-style: none; }
+.fact-list li { padding: .75rem 0; }
+.fact-list li + li { border-top: 1px solid var(--line); }
+.fact-list p { margin-top: .25rem; color: var(--muted); font-size: .88rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.evidence-pre { margin: 0; padding: 1.1rem 1.2rem; border-top: 1px solid var(--line); overflow-x: auto; font: .82rem/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; background: #fbfcfb; }
+.role-tag { font-size: .72rem; padding: .1rem .45rem; border-radius: 99px; background: #edf1ee; color: var(--muted); font-weight: 700; }

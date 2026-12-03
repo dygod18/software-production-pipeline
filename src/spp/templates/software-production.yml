@@ -103,12 +103,19 @@ jobs:
                           name = entry.get("name", "")
                           if entry.find("skipped") is None and name.strip():
                               executed += 1
-                          if entry.find("failure") is None and entry.find("error") is None:
+                          fail_node = entry.find("failure")
+                          if fail_node is None:
+                              fail_node = entry.find("error")
+                          if fail_node is None:
                               continue
                           group = entry.get("classname", "")
-                          if (len(failures) < 12 and re.fullmatch(r"[a-zA-Z0-9_.-]{1,160}", name)
-                                  and re.fullmatch(r"[a-zA-Z0-9_.-]{0,160}", group)):
-                              failures.append({"name": name, "suite": group})
+                          msg = " ".join((fail_node.get("message") or fail_node.text or "").split())[:500]
+                          if (len(failures) < 12 and re.fullmatch(r"[\x20-\x7E]{1,180}", name)
+                                  and re.fullmatch(r"[\x20-\x7E]{0,180}", group)):
+                              item = {"name": name, "suite": group}
+                              if msg:
+                                  item["message"] = msg
+                              failures.append(item)
                   failure_count = max(
                       max(counts, default=0),
                       sum(node.tag in {"failure", "error"} for node in root.iter()),

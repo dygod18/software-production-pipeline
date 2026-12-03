@@ -1,9 +1,10 @@
-"""GitHub App adapter for the bundled software production workflow."""
+"""GitHub App adapter for managed workflows, BYO-CI checks, webhooks, and PR commands."""
 
 from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import io
 import json
 import re
@@ -17,6 +18,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .contracts import is_allowed_image
+
 
 _API = "https://api.github.com"
 _WEB = "https://github.com"
@@ -27,6 +30,8 @@ _PLATFORMS = {"linux/amd64", "linux/arm64"}
 _MAX_JSON = 2 * 1024 * 1024
 _MAX_DIFF = 192 * 1024
 _TEMPLATE = Path(__file__).with_name("templates") / "software-production.yml"
+_PERM_ORDER = {"none": 0, "read": 1, "triage": 2, "write": 3, "maintain": 4, "admin": 5}
+_PINNED_IN_TEXT = re.compile(r"([a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[0-9a-f]{64})")
 
 
 class GitHubError(RuntimeError):
@@ -38,6 +43,14 @@ class GitHubError(RuntimeError):
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+def verify_webhook_signature(secret: str, payload: bytes, signature_header: str) -> bool:
+    """Verify GitHub X-Hub-Signature-256 header using constant-time HMAC comparison."""
+    if not secret or not signature_header or not signature_header.startswith("sha256="):
+        return False
+    expected = "sha256=" + hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature_header.strip())
 
 
 def _json_bytes(value: Any) -> bytes:
@@ -99,6 +112,12 @@ class GitHub:
         self.platform = str(settings.get("platform") or "linux/amd64")
         if self.platform not in _PLATFORMS:
             raise GitHubError("Platform must be linux/amd64 or linux/arm64")
+        self.ci_mode = str(settings.get("ci_mode") or "managed")
+        self.allow_custom_workflow = bool(settings.get("allow_custom_workflow", False))
+        self.allowed_registries = list(settings.get("allowed_registries") or ["ghcr.io/"])
+        self.image_repository = str(settings.get("image_repository") or "")
+        self.required_checks = list(settings.get("required_checks") or [])
+        self.viewer_permission = str(settings.get("viewer_permission") or "write")
         self._installation_cache: tuple[str, float] = ("", 0)
         self._notice_bot_login = ""
         self._opener = urllib.request.build_opener(_NoRedirect())
@@ -106,6 +125,10 @@ class GitHub:
     @property
     def template(self) -> bytes:
         return _TEMPLATE.read_bytes()
+
+    def webhook_secret(self) -> str:
+        env_name = str(self.settings.get("webhook_secret_env") or "")
+        return str(self.env.get(env_name, "") or "") if env_name else ""
 
     def _http(self, method: str, url: str, *, headers=None, payload=None, limit=_MAX_JSON):
         request = urllib.request.Request(url, data=payload, headers=headers or {}, method=method)
@@ -243,9 +266,11 @@ class GitHub:
         if status != 200 or not isinstance(identity, int) or not isinstance(login, str) or not login:
             raise GitHubError("GitHub did not return an authenticated user")
         permission = self._api("GET", f"{self.prefix}/collaborators/{_quote(login)}/permission")
-        if permission.get("permission") != "admin":
-            raise GitHubError("GitHub repository administration permission is required")
-        return {"id": identity, "login": login}
+        perm_name = str(permission.get("permission") or "none").lower()
+        required = _PERM_ORDER.get(self.viewer_permission, _PERM_ORDER["write"])
+        if _PERM_ORDER.get(perm_name, 0) < required:
+            raise GitHubError(f"GitHub repository {self.viewer_permission} permission is required", status=403)
+        return {"id": identity, "login": login, "permission": perm_name}
 
     def _repository(self) -> dict[str, Any]:
         if not self.repository:
@@ -277,7 +302,12 @@ class GitHub:
             return None
 
     def _trusted_workflow(self, git_ref: str) -> bool:
-        return self._content_bytes(self._contents(self.workflow_path, git_ref)) == self.template
+        content = self._content_bytes(self._contents(self.workflow_path, git_ref))
+        if content is None:
+            return False
+        if self.allow_custom_workflow:
+            return len(content.strip()) > 0
+        return content == self.template
 
     def _workflow(self) -> dict[str, Any]:
         workflow = self._api("GET", f"{self.prefix}/actions/workflows/{_quote(self.workflow)}")
@@ -288,12 +318,23 @@ class GitHub:
     def discover(self) -> dict[str, Any]:
         repo = self._repository()
         default_branch = str(repo["default_branch"])
-        dockerfile = self._content_bytes(self._contents("Dockerfile", default_branch))
-        dockerfile_ready = bool(dockerfile and re.search(
-            rb"^\s*FROM[ \t]+[^\r\n]+[ \t]+AS[ \t]+test[ \t]*$", dockerfile,
-            flags=re.IGNORECASE | re.MULTILINE,
-        ))
+        if self.ci_mode == "external":
+            return {
+                "ci_mode": "external",
+                "dockerfile_ready": True,
+                "managed_workflow_ready": True,
+                "repo_id": repo["id"], "default_branch": default_branch, "repository": repo["full_name"],
+                "workflow": self.workflow, "platform": self.platform, "private": bool(repo.get("private")),
+            }
+        dockerfile_ready = True
+        if not self.allow_custom_workflow:
+            dockerfile = self._content_bytes(self._contents("Dockerfile", default_branch))
+            dockerfile_ready = bool(dockerfile and re.search(
+                rb"^\s*FROM[ \t]+[^\r\n]+[ \t]+AS[ \t]+test[ \t]*$", dockerfile,
+                flags=re.IGNORECASE | re.MULTILINE,
+            ))
         return {
+            "ci_mode": "managed",
             "dockerfile_ready": dockerfile_ready,
             "repo_id": repo["id"], "default_branch": default_branch, "repository": repo["full_name"],
             "managed_workflow_ready": self._trusted_workflow(default_branch), "workflow": self.workflow,
@@ -327,9 +368,9 @@ class GitHub:
             "title": str(raw.get("title") or ""), "author": str((raw.get("user") or {}).get("login") or ""),
         }
 
-    def pulls(self) -> list[dict[str, Any]]:
+    def pulls(self, *, max_pages: int = 1) -> list[dict[str, Any]]:
         pulls: list[dict[str, Any]] = []
-        for page in range(1, 6):
+        for page in range(1, max(1, min(max_pages, 5)) + 1):
             items = self._pulls_raw(f"state=all&sort=updated&direction=desc&per_page=100&page={page}")
             for pull in items:
                 head_ref = str((pull.get("head") or {}).get("ref") or "")
@@ -341,6 +382,29 @@ class GitHub:
             if len(items) < 100:
                 break
         return pulls
+
+    def list_pr_comments(self, number: int) -> list[dict[str, Any]]:
+        """Return recent non-bot comments on a PR for operator command processing."""
+        path = self._pr_notice_path(number)
+        comments = self._api("GET", f"{path}?per_page=100&page=1")
+        if not isinstance(comments, list):
+            return []
+        result = []
+        for comment in comments:
+            user = comment.get("user") or {}
+            if user.get("type") == "Bot":
+                continue
+            cid = comment.get("id")
+            uid = user.get("id")
+            if type(cid) is int and type(uid) is int and isinstance(comment.get("body"), str):
+                result.append({
+                    "id": str(cid),
+                    "actor": str(uid),
+                    "login": str(user.get("login") or ""),
+                    "body": comment["body"],
+                    "created_at": str(comment.get("created_at") or ""),
+                })
+        return result
 
     def _pr_notice_bot(self) -> str:
         if not self._notice_bot_login:
@@ -494,8 +558,84 @@ class GitHub:
         ]
         return json.dumps({"sha": expected, "files": files}, ensure_ascii=False)
 
+    def _inspect_external_checks(self, sha: str, *, publish: bool) -> dict[str, Any]:
+        """Inspect existing GitHub Check Runs on a commit for BYO-CI (`ci_mode='external'`)."""
+        data = self._api("GET", f"{self.prefix}/commits/{_sha(sha)}/check-runs?per_page=100")
+        runs = data.get("check_runs") or []
+        if self.required_checks:
+            allowed = set(self.required_checks)
+            selected = [row for row in runs if row.get("name") in allowed]
+            missing = sorted(allowed - {row.get("name") for row in selected})
+            if missing:
+                return {"status": "RUNNING", "evidence": {"sha": sha, "missing_checks": missing}}
+        else:
+            selected = runs
+        if not selected:
+            return {"status": "RUNNING", "evidence": {"sha": sha, "detail": "Waiting for CI check runs"}}
+        pending = [row.get("name") for row in selected if row.get("status") != "completed"]
+        if pending:
+            return {"status": "RUNNING", "evidence": {"sha": sha, "pending_checks": pending}}
+        failed = []
+        discovered_image = ""
+        for row in selected:
+            conclusion = str(row.get("conclusion") or "")
+            output = row.get("output") or {}
+            text_blob = f"{output.get('title') or ''}\n{output.get('summary') or ''}\n{output.get('text') or ''}"
+            if publish and not discovered_image:
+                for match in _PINNED_IN_TEXT.finditer(text_blob):
+                    candidate = match.group(1)
+                    if self._image_allowed(candidate):
+                        discovered_image = candidate
+                        break
+            if conclusion not in {"success", "neutral", "skipped"}:
+                failed.append({
+                    "name": str(row.get("name") or "check"),
+                    "conclusion": conclusion,
+                    "url": str(row.get("html_url") or ""),
+                    "summary": str(output.get("summary") or output.get("title") or "")[:400],
+                })
+        evidence: dict[str, Any] = {
+            "sha": sha,
+            "ci_mode": "external",
+            "checks": [{"name": row.get("name"), "conclusion": row.get("conclusion"), "url": row.get("html_url")} for row in selected[:20]],
+        }
+        if failed:
+            evidence["failed_checks"] = failed
+            return {
+                "status": "FAILED",
+                "reproducible": False,
+                "error": f"External CI checks failed: {', '.join(item['name'] for item in failed[:5])}",
+                "evidence": evidence,
+            }
+        if publish:
+            if not discovered_image:
+                return {
+                    "status": "RUNNING",
+                    "evidence": {**evidence, "detail": "Waiting for pinned image digest in CI check output"},
+                }
+            return {
+                "status": "SUCCEEDED",
+                "image": discovered_image,
+                "image_digest_ref": discovered_image,
+                "evidence": evidence,
+            }
+        return {"status": "SUCCEEDED", "evidence": evidence}
+
+    def _image_allowed(self, image: str) -> bool:
+        if self.image_repository:
+            prefix = self.image_repository.lower() + "@"
+            if not image.lower().startswith(prefix) or not _DIGEST.fullmatch(image[len(prefix):]):
+                return False
+            return True
+        if self.allowed_registries == ["ghcr.io/"]:
+            prefix = f"ghcr.io/{self.repository.lower()}@"
+            return image.startswith(prefix) and bool(_DIGEST.fullmatch(image.removeprefix(prefix)))
+        return is_allowed_image(image, self.allowed_registries)
+
     def dispatch(self, sha: str, action_id: str, *, publish: bool) -> dict[str, Any]:
         source = _sha(sha)
+        if self.ci_mode == "external":
+            return {"status": "RUNNING", "external_id": f"external:{'publish' if publish else 'test'}:{source[:12]}"}
         token = _hash_token(action_id)
         try:
             repo = self._repository()
@@ -556,6 +696,11 @@ class GitHub:
             raise GitHubError("Invalid workflow receipt archive") from None
 
     def inspect_build(self, action_id: str, sha: str, *, publish: bool) -> dict[str, Any]:
+        if self.ci_mode == "external":
+            try:
+                return self._inspect_external_checks(sha, publish=publish)
+            except GitHubError as exc:
+                return {"status": "UNKNOWN", "error": str(exc)}
         title = _run_title(action_id, sha, publish)
         try:
             repo = self._repository()
@@ -613,8 +758,11 @@ class GitHub:
                     if not isinstance(test, dict):
                         continue
                     name, suite = str(test.get("name") or ""), str(test.get("suite") or "")
-                    if re.fullmatch(r"[A-Za-z0-9_.-]{1,160}", name) and re.fullmatch(r"[A-Za-z0-9_.-]{0,160}", suite):
-                        proof.append({"name": name, "suite": suite, "sha": sha})
+                    if re.fullmatch(r"[\x20-\x7E]{1,180}", name) and re.fullmatch(r"[\x20-\x7E]{0,180}", suite):
+                        item = {"name": name, "suite": suite, "sha": sha}
+                        if isinstance(test.get("message"), str) and test["message"].strip():
+                            item["message"] = test["message"].strip()[:500]
+                        proof.append(item)
                     if len(proof) == 12:
                         break
                 reproducible = not publish and data.get("test_result") == "test_failed" and bool(proof)
@@ -629,8 +777,7 @@ class GitHub:
                 result["evidence"].update(test_result="passed", executed_tests=executed)
             if publish:
                 image = str(data.get("image") or "")
-                prefix = f"ghcr.io/{self.repository.lower()}@"
-                if not image.startswith(prefix) or not _DIGEST.fullmatch(image.removeprefix(prefix)):
+                if not self._image_allowed(image):
                     return {"status": "UNKNOWN", "error": "Invalid immutable workflow image", **result}
                 result["image"] = result["image_digest_ref"] = image
                 result["evidence"]["image_index"] = data.get("image_index")
