@@ -205,11 +205,13 @@ tbody tr:hover { background: #fbfcfb; }
 .button.danger { background: var(--danger-soft); color: var(--danger); border-color: #e6bbb6; }
 .button.danger:hover { background: #f8e0dc; }
 .button-group { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
+.page-heading .button-group { flex-shrink: 0; }
 
 .facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border-top: 1px solid var(--line); }
 .facts div, .connection dl div { min-width: 0; padding: .72rem 1.2rem; }
 .facts div:nth-child(even) { border-left: 1px solid var(--line); }
 .facts div:nth-child(n + 3) { border-top: 1px solid var(--line); }
+.facts div:last-child:nth-child(odd) { grid-column: 1 / -1; }
 dt { color: var(--muted); font-size: .78rem; font-weight: 660; }
 dd { padding-top: .16rem; font-size: .9rem; overflow-wrap: anywhere; }
 code { font: .835rem/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; overflow-wrap: anywhere; }

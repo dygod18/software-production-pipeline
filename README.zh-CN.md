@@ -11,6 +11,31 @@
 
 **[安装并跑通第一次发布](docs/quickstart.zh-CN.md)** · [试跑 Hello 示例](examples/hello)
 
+## 控制台预览
+
+![发布总览工作台](docs/assets/console-overview.png)
+
+<details open>
+<summary><strong>生产审批与 Checks &amp; Diagnostics 现场</strong>（AI 审查、测试证据、预发健康与一键审批）</summary>
+
+![生产审批与检查详情](docs/assets/console-run-approval.png)
+
+</details>
+
+<details>
+<summary><strong>观察期异常诊断与一键止血回滚</strong>（Pod 重启异常捕获、Retry 与回滚上一稳定镜像）</summary>
+
+![故障诊断与回滚](docs/assets/console-run-recovery.png)
+
+</details>
+
+<details>
+<summary><strong>渐进式接入与预检中心</strong>（BYO-CI / 托管模式、环境健康检查与可选模型）</summary>
+
+![接入与预检中心](docs/assets/console-connections.png)
+
+</details>
+
 ## 快速开始（本地模式）
 
 ```sh

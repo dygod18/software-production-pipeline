@@ -11,6 +11,31 @@ Open a PR and stop babysitting releases. Software Production Pipeline notifies y
 
 **[Install and run your first release](docs/quickstart.md)** · [Try the Hello example](examples/hello)
 
+## Console preview
+
+![Release Console Overview](docs/assets/console-overview.png)
+
+<details open>
+<summary><strong>Production approval &amp; Checks &amp; Diagnostics</strong> (AI review, test counts, staging health, and inspectable evidence)</summary>
+
+![Production Approval and Diagnostics](docs/assets/console-run-approval.png)
+
+</details>
+
+<details>
+<summary><strong>Observation failure diagnostics &amp; one-click rollback</strong> (Pod restart delta detection, Retry, and baseline rollback)</summary>
+
+![Failure Recovery and Rollback](docs/assets/console-run-recovery.png)
+
+</details>
+
+<details>
+<summary><strong>Connections &amp; preflight checks</strong> (External/managed CI mode, live health verification, and optional model)</summary>
+
+![Connections and Preflight](docs/assets/console-connections.png)
+
+</details>
+
 ## Quick start (local)
 
 ```sh
